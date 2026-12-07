@@ -89,7 +89,15 @@ In the client providers, a change of context should be handle to retrieve a new 
 
 When the function `onContextChange` is called, the provider should call the `/ofrep/v1/evaluate/flags` endpoint with the evaluation context in the body to check if the cache needs to be updated. In that situation the provider must handle the response the same way it does for polling, with these exceptions:
 
-- If the request fails, the provider must clear its cache and the context change must fail, so the SDK emits an `error` event. Evaluations for the previous context must not be served for the new one.
+- If the request fails, the provider must compare the cache keys of the previous and new context, using the cache-key generator from [ADR-0009](../service/adrs/0009-local-storage-for-static-context-providers.md) (this applies even if the provider doesn't persist its cache):
+  - Same key: keep serving the cached flags and emit a `stale` event. `stale` means the cached flags match the current cache key, but may be out of date.
+  - Different key, or an authorization error (`401`, `403`): clear the cache, and the context change must fail, so the SDK emits an `error` event. Flags cached for a different key must not be served.
+
+  By default (with the default cache-key generator, which uses the `targetingKey` but not other context attributes):
+  - If the `targetingKey` is unchanged, the provider keeps serving the cached flags and emits `stale`.
+  - If the `targetingKey` changed, the provider clears the cache and the context change fails (`error`).
+
+  Applications that want any context change to clear the cache can supply a generator that includes the full context.
 - A response for an outdated context must be discarded. A request in flight must not delay a later context change; the provider may cancel it.
 
 ## Application lifecycle
