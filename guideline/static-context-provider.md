@@ -95,5 +95,5 @@ When the function `onContextChange` is called, the provider should call the `/of
 ## Application lifecycle
 Client applications are often backgrounded (e.g. a hidden browser tab or a backgrounded mobile app). In that situation:
 
-- The provider should pause polling while the application is backgrounded, and close SSE connections as described in [ADR-0008](../service/adrs/0008-sse-for-bulk-evaluation-changes.md).
-- When the application returns to the foreground, the provider should refresh its flags as described in [ADR-0010](../service/adrs/0010-disable-default-polling-for-static-context-providers.md).
+- The provider should pause polling while the application is backgrounded, and close SSE connections once the inactivity delay (`inactivityDelaySec`) elapses, as described in [ADR-0008](../service/adrs/0008-sse-for-bulk-evaluation-changes.md).
+- When the application returns to the foreground, the provider should reconnect any SSE connections closed during inactivity and refresh its flags, as described in [ADR-0008](../service/adrs/0008-sse-for-bulk-evaluation-changes.md) and [ADR-0010](../service/adrs/0010-disable-default-polling-for-static-context-providers.md).
