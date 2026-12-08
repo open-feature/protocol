@@ -51,7 +51,7 @@ The provider always hashes the value the generator returns; the generator only r
 It receives the request inputs available before any response, so the key is always assemblable on a cold start: the OFREP base URL, the auth credential, the bound `domain`, the `targetingKey`, and the full static evaluation context.
 The default generator maximizes isolation by using the OFREP base URL, auth credential, bound `domain`, and `targetingKey`.
 Applications can narrow the key (e.g. drop the auth credential for rotating-token setups) or broaden it (e.g. add stable context fields): the default scopes as tightly as possible out of the box, and applications relax it where they do not need it.
-The cache key also decides whether cached flags can be served after a failed context change: if the previous and new context share a key, the provider keeps serving its cached flags (`stale`); otherwise it clears them (`error`). See the [static-context provider guideline](../../guideline/static-context-provider.md#change-context).
+The cache key also decides whether cached flags can be served after a failed context change: if the previous and new context share a key, the provider keeps serving its cached flags (`stale`), unless the failure is a `401` or `403`; otherwise it clears them (`error`). See the [static-context provider guideline](../../guideline/static-context-provider.md#change-context).
 
 ```ts
 // returns the key material to hash; the provider hashes the result into cacheKeyHash
