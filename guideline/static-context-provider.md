@@ -16,7 +16,7 @@ An OFREP client provider implementation must, at the time of creation, accept at
   - In the constructor, the provider should check if the `baseURL` is a valid URL and return an error if the URL is invalid.
 - `headers`: The headers to use when calling the OFREP endpoints *(e.g.:`Authorization`, Custom headers, etc ...)*.
 - `pollInterval`: The polling interval defining how often to update the cached flags in the provider.
-  - If `pollInterval` is equal to 0, polling will be disabled.
+  - If `pollInterval` is equal to 0, polling will be disabled. Polling should be disabled by default ([ADR-0010](../service/adrs/0010-disable-default-polling-for-static-context-providers.md)).
   - See [polling section](#polling) for more details.
 - `timeoutMs`: This specifies the duration to wait for a response before canceling the HTTP request. If no value is provided, a default timeout of `10_000 milliseconds` must be applied.
 
@@ -76,6 +76,8 @@ When calling the API the provider can receive those response codes:
 - `304`: Means that the current cache is up-to-date.
 - `401`, `403`: The provider is not authorized to call the OFREP API. In that situation the provider should emit a `fatal` event and stop the polling mechanism. The provider will be in a [terminal error state](https://openfeature.dev/specification/sections/flag-evaluation#requirement-177).
 - `429`: The provider has reached the rate limit of the flag management system. In that situation the provider should read the `Retry-After` header from the response and ensure that no call to the endpoint happened before this date.
+  - Providers must handle both `Retry-After` forms allowed by the [OpenAPI specification](../service/openapi.yaml): a number of seconds or an RFC 3339 date-time.
+- Any other error (e.g. `5xx`, network errors, timeouts): the provider should keep its cache and emit a `stale` event. A later successful response emits a `ready` event.
 - `200`: The cache is outdated. In that situation the provider must:
   1. Clear the actual cache.
   2. Cache the new evaluation details received.
@@ -85,4 +87,21 @@ When calling the API the provider can receive those response codes:
 ## Change context
 In the client providers, a change of context should be handle to retrieve a new version of the cache, it is called that the [Provider context reconciliation](https://openfeature.dev/specification/sections/providers/#26-provider-context-reconciliation).
 
-When the function `onContextChange` is called, the provider should call the `/ofrep/v1/evaluate/flags` endpoint with the evaluation context in the body to check if the cache needs to be updated. In that situation the provider must handle the response the same way it does for polling.
+When the function `onContextChange` is called, the provider should call the `/ofrep/v1/evaluate/flags` endpoint with the evaluation context in the body to check if the cache needs to be updated. In that situation the provider must handle the response the same way it does for polling, with these exceptions:
+
+- If the request fails, the provider must compare the cache keys of the previous and new context, using the cache-key generator from [ADR-0009](../service/adrs/0009-local-storage-for-static-context-providers.md) with the provider's current URL, credential, and domain, so only the context can differ (this applies even if the provider doesn't persist its cache):
+  - Same key: keep serving the cached flags and emit a `stale` event. `stale` means the cached flags match the current cache key, but may be out of date.
+  - Different key, or an authorization error (`401`, `403`): clear the cache and its `ETag`, and the context change must fail, so the SDK emits an `error` event. Flags cached for a different key must not be served.
+
+  By default (with the default cache-key generator, which uses the `targetingKey` but not other context attributes):
+  - If the `targetingKey` is unchanged, the provider keeps serving the cached flags and emits `stale` (except on `401`/`403`, as above).
+  - If the `targetingKey` changed, the provider clears the cache and the context change fails (`error`).
+
+  Applications that want any context change to clear the cache can supply a generator that includes the full context.
+- A response or failure for an outdated context must be discarded, including a failure caused by cancellation. A request in flight must not delay a later context change; the provider may cancel it.
+
+## Application lifecycle
+Client applications are often backgrounded (e.g. a hidden browser tab or a backgrounded mobile app). In that situation:
+
+- The provider should pause polling while the application is backgrounded, and close SSE connections once the inactivity delay (`inactivityDelaySec`) elapses, as described in [ADR-0008](../service/adrs/0008-sse-for-bulk-evaluation-changes.md).
+- When the application returns to the foreground, the provider should reconnect any SSE connections closed during inactivity and refresh its flags, as described in [ADR-0008](../service/adrs/0008-sse-for-bulk-evaluation-changes.md) and [ADR-0010](../service/adrs/0010-disable-default-polling-for-static-context-providers.md).
