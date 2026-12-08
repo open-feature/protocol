@@ -89,13 +89,12 @@ In the client providers, a change of context should be handle to retrieve a new 
 
 When the function `onContextChange` is called, the provider should call the `/ofrep/v1/evaluate/flags` endpoint with the evaluation context in the body to check if the cache needs to be updated. In that situation the provider must handle the response the same way it does for polling, with these exceptions:
 
-- If the request fails, the provider must compare the cache keys of the previous and new context, using the cache-key generator from [ADR-0009](../service/adrs/0009-local-storage-for-static-context-providers.md) with the provider's current URL, credential, and domain, so only the context can differ (this applies even if the provider doesn't persist its cache):
-  - Same key: keep serving the cached flags and emit a `stale` event. `stale` means the cached flags match the current cache key, but may be out of date.
-  - Different key, or an authorization error (`401`, `403`): clear the cache and its `ETag`, and the context change must fail, so the SDK emits an `error` event. Flags cached for a different key must not be served.
+- The provider must compare the cache keys of the previous and new context, using the cache-key generator from [ADR-0009](../service/adrs/0009-local-storage-for-static-context-providers.md) with the provider's current URL, credential, and domain, so only the context can differ (this applies even if the provider doesn't persist its cache). If they differ, it must clear its cache and its `ETag`, so flags cached for the previous key are never served for the new one.
+- If the request fails:
+  - Flags still cached: keep serving them and emit a `stale` event. `stale` means the cached flags match the current cache key, but may be out of date.
+  - No flags cached, or an authorization error (`401`, `403`): clear the cache and its `ETag`, and the context change must fail, so the SDK emits an `error` event.
 
-  By default (with the default cache-key generator, which uses the `targetingKey` but not other context attributes):
-  - If the `targetingKey` is unchanged, the provider keeps serving the cached flags and emits `stale` (except on `401`/`403`, as above).
-  - If the `targetingKey` changed, the provider clears the cache and the context change fails (`error`).
+  By default (with the default cache-key generator, which uses the `targetingKey` but not other context attributes), a failed context change keeps the cached flags (`stale`) if the `targetingKey` is unchanged, and fails (`error`) if it changed.
 
   Applications that want any context change to clear the cache can supply a generator that includes the full context.
 - A response or failure for an outdated context must be discarded, including a failure caused by cancellation. A request in flight must not delay a later context change; the provider may cancel it.
