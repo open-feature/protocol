@@ -24,13 +24,8 @@ Persisting the last successful static-context evaluation and loading it on start
 
 ## Decision
 
-Static-context providers should persist their last successful bulk evaluation in local persistent storage by default, and use local-cache-first initialization to serve persisted evaluations immediately on startup.
-
-Providers should expose a `cacheMode` option that controls this behavior, with three supported values:
-
-- `local-cache-first` (default): load from the persisted cache immediately on startup so `initialize()` can return right away, then refresh from the network in the background.
-- `network-first`: matches the existing provider behavior (block `initialize()` on the network request) with a local-cache backup for offline and transient-error scenarios. Successful evaluations are still persisted to disk so future startups have a fallback when the network is unavailable, but cached values are never used on the happy path or on auth/configuration errors.
-- `disabled`: no persistence at all. The in-memory cache is used during the session but nothing is written to or read from local storage. `initialize()` blocks on the network request (same as a cache miss).
+Static-context providers should persist their last successful bulk evaluation in local persistent storage by default, and make persisted values readable on startup, signalled with `PROVIDER_STALE`, while the network request is in flight.
+Providers should expose a `cacheMode` option with two values: `network-first` (default), described below, and `disabled`, which turns persistence off.
 
 The persisted entry should include:
 
@@ -51,7 +46,7 @@ The provider always hashes the value the generator returns; the generator only r
 It receives the request inputs available before any response, so the key is always assemblable on a cold start: the OFREP base URL, the auth credential, the bound `domain`, the `targetingKey`, and the full static evaluation context.
 The default generator maximizes isolation by using the OFREP base URL, auth credential, bound `domain`, and `targetingKey`.
 Applications can narrow the key (e.g. drop the auth credential for rotating-token setups) or broaden it (e.g. add stable context fields): the default scopes as tightly as possible out of the box, and applications relax it where they do not need it.
-The cache key also decides whether cached flags survive a context change: if the previous and new context have different keys, the provider clears its cached flags right away, so a failed context change can only keep (`stale`) flags cached for the same key, and never on a `401` or `403`. See the [static-context provider guideline](../../guideline/static-context-provider.md#change-context).
+The cache key also decides whether cached flags survive a context change: if the previous and new context have different keys, the provider clears its cached flags right away, so after a failed context change (`error`) only flags cached for the same key stay readable, and never on a `401` or `403`. See the [static-context provider guideline](../../guideline/static-context-provider.md#change-context).
 
 ```ts
 // returns the key material to hash; the provider hashes the result into cacheKeyHash
@@ -93,49 +88,15 @@ Persistent local storage acts as the source used to bootstrap that in-memory cac
 
 ### Initialization
 
-The initialization flow depends on the configured `cacheMode`. The default `local-cache-first` behavior is described in detail below and reflected in the sequence diagram; `network-first` and `disabled` follow variants of the same flow described in their own subsections.
+1. Attempt to load a matching persisted entry (matching `cacheKeyHash` and within its TTL).
+2. If one exists, populate the in-memory cache from it and emit `PROVIDER_STALE`. Evaluations use `CACHED` as the reason.
+3. Await the `/ofrep/v1/evaluate/flags` request, sending the persisted `ETag` (if any) with `If-None-Match`:
+   - `200`: update the in-memory cache and the persisted entry; `initialize()` returns (`PROVIDER_READY`).
+   - `304`: the persisted values are current; `initialize()` returns (`PROVIDER_READY`).
+   - `401`, `403`: `initialize()` fails with `PROVIDER_FATAL`.
+   - Any other error: `initialize()` fails (`PROVIDER_ERROR`). Persisted values stay readable, and the provider keeps retrying and emits `PROVIDER_READY` on success.
 
-#### `local-cache-first` initialization (default)
-
-1. Attempt to load a matching persisted bulk evaluation from local storage (matching `cacheKeyHash`).
-2. **If a matching persisted entry exists (cache hit):**
-   - Populate the in-memory cache from the persisted entry immediately.
-   - Return from `initialize()` so the SDK can emit `PROVIDER_READY`. Evaluations served from the persisted entry should use `CACHED` as the evaluation reason.
-   - Attempt the `/ofrep/v1/evaluate/flags` request in the background.
-   - If the background request succeeds, update the in-memory cache from the response, update the persisted entry, and emit `PROVIDER_CONFIGURATION_CHANGED`. Evaluations should switch to the server-provided reasons.
-   - If the background request fails with a transient or server error (network unavailable, `5xx`), continue serving cached values and retry on the normal polling schedule.
-   - If the background request fails with an authorization or configuration error (`401`, `403`, `400`), log the error and emit a `PROVIDER_ERROR` event, then continue serving cached values for the current session. Auth or config errors alone should not invalidate the persisted entry; the cache TTL is what governs when it stops being served. This ensures that subsequent cold starts can still bootstrap from cached values while the error is investigated, rather than immediately degrading to defaults.
-3. **If no matching persisted entry exists (cache miss):**
-   - Attempt the `/ofrep/v1/evaluate/flags` request and await the response.
-   - If the request succeeds, populate the in-memory cache from the response, persist the entry, and return from `initialize()` (SDK emits `PROVIDER_READY`).
-   - If the request fails with a transient or server error, preserve the existing initialization failure behavior (SDK emits `PROVIDER_ERROR`).
-   - If the request fails with an authorization or configuration error, preserve the existing initialization failure behavior (SDK emits `PROVIDER_ERROR` with error code `PROVIDER_FATAL`).
-
-#### `network-first` initialization
-
-This mode matches the existing behavior of today's OFREP static-context providers (`js-sdk-contrib`, `kotlin-sdk-contrib`, `ofrep-swift-client-provider`), which all block `initialize()` on a network request, with one addition: successful evaluations are persisted to disk and used as a fallback when the network is unavailable. An application migrating from today's provider to `network-first` sees no UX change on the happy path, and gains graceful recovery when the network is unreachable or the server returns a transient error.
-
-In this mode, `initialize()` awaits the initial `/ofrep/v1/evaluate/flags` request (subject to the provider's request timeout) rather than returning immediately from cache. A persisted entry is only used as a fallback when the network is unavailable.
-
-1. Attempt the `/ofrep/v1/evaluate/flags` request and await the response.
-2. **If the request succeeds**: populate the in-memory cache from the response, persist the entry, and return from `initialize()` (SDK emits `PROVIDER_READY`). Evaluations use the server-provided reasons. The application sees fresh values from the first evaluation with no cached flash.
-3. **If the request fails with a transient or server error, or times out**:
-   - Attempt to load a matching persisted entry from local storage.
-   - If one exists, populate the in-memory cache from it and return from `initialize()` (SDK emits `PROVIDER_READY`). Evaluations use `CACHED` as the reason. Continue retrying the network request in the background.
-   - If no persisted entry exists, preserve the existing initialization failure behavior (SDK emits `PROVIDER_ERROR`).
-4. **If the request fails with an authorization or configuration error (`401`, `403`, `400`)**: preserve the existing initialization failure behavior (SDK emits `PROVIDER_ERROR` with error code `PROVIDER_FATAL`). Do not fall back to cached values, even if a persisted entry exists. The application has explicitly chosen to block on a fresh evaluation; an auth or configuration error is a real problem that should be surfaced rather than masked by cache.
-
-Applications choosing `network-first` should consider lowering the provider's request timeout from its default so that initialization falls back to cache quickly when the network is unavailable, rather than leaving users staring at a loading state.
-
-#### `disabled` cache initialization
-
-When `cacheMode` is `disabled`, the provider does not read from or write to local storage. `initialize()` blocks on the `/ofrep/v1/evaluate/flags` request and behaves the same as the cache-miss path in `local-cache-first` mode. Persistence-related options (the cache-key generator, TTL) have no effect.
-
-#### `local-cache-first` initialization sequence
-
-The diagrams below illustrate the `local-cache-first` flow in three parts: cache-hit initialization (with background refresh), cache-miss initialization, and the normal polling cycle. `network-first` and `disabled` modes follow the flows described in their respective subsections above.
-
-**Cache hit — initialization from persisted entry, then background refresh:**
+With `cacheMode: "disabled"`, steps 1 and 2 are skipped.
 
 ```mermaid
 sequenceDiagram
@@ -146,46 +107,20 @@ sequenceDiagram
 
     App->>Provider: initialize(context)
     Provider->>Storage: load persisted evaluation
-    Storage-->>Provider: persisted entry
-    Provider->>Provider: Populate in-memory cache
-    Provider-->>App: PROVIDER_READY (from cache, reason: CACHED)
-
-    Provider->>Server: POST /ofrep/v1/evaluate/flags (background)
-    alt Request succeeds
-        Server-->>Provider: 200 OK (flags + ETag)
-        Provider->>Provider: Update in-memory cache
-        Provider->>Storage: Persist updated entry
-        Provider-->>App: PROVIDER_CONFIGURATION_CHANGED
-    else Transient error
-        Note over Provider: Continue serving cached values
-    else Auth/config error
-        Provider-->>App: PROVIDER_ERROR (logged, non-fatal)
-        Note over Provider: Continue serving cached values
+    opt Matching entry
+        Storage-->>Provider: persisted entry
+        Provider-->>App: PROVIDER_STALE (reason: CACHED)
     end
-```
-
-**Cache miss — no persisted entry, block on network:**
-
-```mermaid
-sequenceDiagram
-    participant App as Application
-    participant Provider as OFREP Provider
-    participant Storage as Local Storage
-    participant Server as OFREP Service
-
-    App->>Provider: initialize(context)
-    Provider->>Storage: load persisted evaluation
-    Storage-->>Provider: none
-    Provider->>Server: POST /ofrep/v1/evaluate/flags
-    alt Request succeeds
-        Server-->>Provider: 200 OK (flags + ETag)
-        Provider->>Provider: Populate in-memory cache
-        Provider->>Storage: Persist entry
+    Provider->>Server: POST /ofrep/v1/evaluate/flags (If-None-Match)
+    alt 200 or 304
+        Server-->>Provider: flags + ETag, or 304
+        Provider->>Storage: persist entry (on 200)
         Provider-->>App: PROVIDER_READY
-    else Transient error
-        Provider-->>App: PROVIDER_ERROR
-    else Auth/config error
+    else 401 or 403
         Provider-->>App: PROVIDER_ERROR (fatal)
+    else Other error
+        Provider-->>App: PROVIDER_ERROR (persisted values stay readable)
+        Note over Provider: Retry, PROVIDER_READY on success
     end
 ```
 
@@ -209,17 +144,17 @@ sequenceDiagram
     end
 ```
 
-The sequence diagrams above show the default `local-cache-first` flow. In `network-first` mode, `initialize()` instead awaits the network request first and only loads from cache on network failure (see the "`network-first` initialization" subsection above). In `disabled` mode, no storage reads or writes occur and `initialize()` blocks on the network request the same way the cache-miss path does today.
+### Readiness events
 
-### Why PROVIDER_READY and not PROVIDER_STALE on cache hit
+`PROVIDER_READY` always means values confirmed by the network, and application authors choose where to wait: on `PROVIDER_STALE` for cached values, or on `PROVIDER_READY` for confirmed ones.
+Emitting `PROVIDER_READY` on persisted values would let code that trusts it act on values that may not match the current context (e.g. values evaluated before the user upgraded their plan).
 
-The spec defines `READY` as "the provider has been initialized, and is able to reliably resolve flag values" and `STALE` as "the provider's cached state is no longer valid and may not be up-to-date with the source of truth."
+> [!TIP]
+> The choice belongs to the application, not the provider configuration, and can differ per workload or even per flag.
+> An app that is often offline can render on `PROVIDER_STALE` instead of hanging on the network, while a flow that must not act on outdated values (e.g. a kill switch or a permission check) waits for `PROVIDER_READY`.
 
-On cache-hit startup, the provider emits `PROVIDER_READY` rather than `PROVIDER_STALE` for two reasons.
-First, at the moment of loading from cache, the provider does not yet know whether the cached values differ from the server. The values were correct as of the last successful evaluation and may still be current. The background refresh will determine whether they have changed.
-Second, `PROVIDER_STALE` would break the initialization contract. Applications and SDKs listen for `PROVIDER_READY` to begin flag evaluation. If the provider emitted `PROVIDER_STALE` instead, the SDK would not transition out of `NOT_READY`, and flag evaluations would short-circuit to defaults, which defeats the purpose of local-cache-first initialization.
-
-If the background refresh fails and the provider cannot confirm that cached values are current, the provider may emit `PROVIDER_STALE` at that point to signal that values may be out of date.
+SDKs that subscribe to provider events before calling `initialize()` (such as the JS web SDK) move out of `NOT_READY` on that `PROVIDER_STALE`, so evaluations are not short-circuited to defaults.
+Initialization still ends in `PROVIDER_READY` or `PROVIDER_ERROR`, as spec v0.9.0 requires; `PROVIDER_STALE` is only an intermediate state.
 
 ### Cache matching and fallback
 
@@ -228,15 +163,12 @@ This includes a matching `cacheKeyHash`, which by default is derived from the OF
 
 The cache key is intentionally derived from the OFREP resource and `targetingKey` rather than the full evaluation context.
 Static-context evaluations on the server can depend on context properties beyond `targetingKey`, so cached values may not reflect the current full context.
-However, hashing the full context is impractical for local-cache-first startup because many implementations set volatile context properties on initialization (e.g. `lastSessionTime`, `lastSeen`, `sessionId`) that would change the hash on every app restart, defeating the purpose of persistence.
+However, hashing the full context is impractical for startup because many implementations set volatile context properties on initialization (e.g. `lastSessionTime`, `lastSeen`, `sessionId`) that would change the hash on every app restart, defeating the purpose of persistence.
 The accepted tradeoff is that the cache is keyed by the OFREP resource and identity inputs (base URL, auth credential, bound `domain`, and `targetingKey`) rather than the full context: a change in any of them invalidates the cache, but changes to other context properties do not. Short-lived or rotating credentials can be dropped from the key via the cache-key generator to avoid frequent invalidation.
 Those properties only affect evaluation when the server is reachable, at which point the provider refreshes anyway.
 
-When the provider has not initialized from cache (cache miss path, or `network-first` mode), providers must not silently fall back to persisted data for authorization failures, invalid requests, or other responses that indicate a configuration or protocol problem. In `network-first` mode this applies even when a matching persisted entry exists: the application has explicitly chosen to block on a fresh evaluation, and an auth or configuration error should be surfaced rather than masked by the cache.
-
-In `network-first` mode, fallback to a persisted entry is limited to network errors, `5xx` responses, and request timeouts. If a persisted entry exists in those cases, the provider loads it, emits `PROVIDER_READY` with `CACHED` as the evaluation reason, and continues retrying in the background.
-
-When the provider has already initialized from cache (cache hit path in `local-cache-first` mode), authorization or configuration errors from the background refresh should be logged and emitted as `PROVIDER_ERROR` events. The provider should continue serving cached values for the current session rather than revoking a working state. Auth or config errors alone should not invalidate the persisted entry; the cache TTL is what governs when it stops being served. This avoids degrading subsequent cold starts to defaults while the error is investigated.
+Response handling, including authorization errors, follows the [static-context provider guideline](../../guideline/static-context-provider.md).
+Errors alone do not invalidate the persisted entry; the cache TTL governs when it stops being served.
 
 ### Refresh and revalidation
 
@@ -245,13 +177,7 @@ If an `ETag` was stored with the persisted entry, the provider should use it wit
 
 ### Configuration
 
-Providers should expose a `cacheMode` option with values `local-cache-first` (default), `network-first`, or `disabled`. Applications choose the mode based on their UX and consistency requirements:
-
-- `local-cache-first` is appropriate for most mobile and web applications where the flash-of-defaults problem on cold start is the primary UX concern.
-- `network-first` is appropriate for single-page applications and other use cases that already block rendering on initialization and want fresh values on every cold start, with cached values used only as a fallback when the network is unreachable.
-- `disabled` is appropriate when platform requirements or policy constraints forbid persisting evaluation data.
-
-Applications using `network-first` should consider lowering the provider's request timeout (`timeoutMs` or equivalent) from the default (typically `10000` ms) to a shorter value appropriate for blocking initialization, so that users do not sit on a loading state for the full timeout when the network is unavailable.
+Persistence is on by default (`cacheMode: "network-first"`). `cacheMode: "disabled"` turns it off when platform requirements or policy constraints forbid persisting evaluation data.
 
 When applications configure more than one static-context provider against the same underlying storage (same browser origin, shared app container, etc.), the default cache key already separates instances that differ by OFREP base URL, auth credential, or bound `domain`. Instances that share all of those can supply a custom cache-key generator to namespace their persisted entries so they do not load or overwrite each other's bulk evaluations.
 
@@ -261,10 +187,10 @@ Providers may additionally allow replacing the storage backend when platform req
 
 ### Positive
 
-- Local-cache-first initialization eliminates the flash-of-defaults problem, where applications briefly show default values before evaluated values arrive
+- Persisted values on startup eliminate the flash-of-defaults problem, where applications briefly show default values before evaluated values arrive, for applications that render on `PROVIDER_STALE`
 - Static-context providers become resilient to offline application startup when a last-known evaluation exists
 - Web and mobile applications preserve feature state across restarts instead of losing it with the in-memory cache
-- Applications with strict consistency requirements (e.g., SPAs that already block rendering on flag evaluation and prefer fresh values on every cold start over potential flicker from cached values) can opt into `network-first` mode while still retaining persistence for offline fallback
+- Applications choose per workload whether to render on persisted values (`PROVIDER_STALE`) or wait for confirmed ones (`PROVIDER_READY`), without a provider-wide mode
 - The decision aligns with the established pattern used by vendor SDKs (LaunchDarkly, Statsig, DevCycle, Eppo) and with the existing OFREP model where static-context providers evaluate remotely once and then read locally
 - Reusing the stored `ETag` allows efficient revalidation when connectivity returns
 - Provider implementations get a consistent default expectation for offline behavior across ecosystems
@@ -273,10 +199,11 @@ Providers may additionally allow replacing the storage backend when platform req
 
 - Providers become more complex because they must manage persistence, cache-key matching, and recovery flows
 - Persisted evaluations may become stale, so applications can continue using outdated flag values while offline
-- Applications may briefly see stale cached values before fresh values arrive, and should handle `PROVIDER_CONFIGURATION_CHANGED` events if they need to react to updates
+- Applications that render on `PROVIDER_STALE` may briefly see outdated values, and should handle `PROVIDER_READY` and `PROVIDER_CONFIGURATION_CHANGED` events to pick up fresh ones
+- Code that waits for `PROVIDER_READY` waits for a network round trip even when a persisted entry exists
 - Persisting evaluation data on-device means flag values are stored in plaintext in platform-local storage, which may be accessible to other code running in the same origin (web) or on compromised devices (mobile)
 - Mobile platforms do not share a single storage API, so providers may need platform-specific defaults behind a common abstraction
-- Existing OFREP static-context providers (`js-sdk-contrib`, `kotlin-sdk-contrib`, `ofrep-swift-client-provider`) all block `initialize()` on a network request today. Adopting local-cache-first initialization requires lifecycle and event model changes in each implementation, particularly the Kotlin provider which currently emits `PROVIDER_READY` on poll updates instead of `PROVIDER_CONFIGURATION_CHANGED`
+- Existing OFREP static-context providers (`js-sdk-contrib`, `kotlin-sdk-contrib`, `ofrep-swift-client-provider`) all block `initialize()` on a network request today. Adopting persisted startup requires lifecycle and event model changes in each implementation, particularly the Kotlin provider which currently emits `PROVIDER_READY` on poll updates instead of `PROVIDER_CONFIGURATION_CHANGED`
 
 ## Alternatives Considered
 
@@ -291,17 +218,12 @@ In this approach, the provider always attempts the network request first and onl
 This is simpler to implement but introduces the flash-of-defaults problem on every normal startup: applications must wait for the network response before flag evaluations return meaningful values.
 Every major vendor SDK (LaunchDarkly, Statsig, DevCycle, Eppo) uses local-cache-first initialization instead because it produces better UX for end users.
 
-This approach is still available to applications as a non-default mode via `cacheMode: "network-first"`, which is appropriate for SPAs and similar use cases that already block rendering on initialization.
+Applications that prefer this behavior wait for `PROVIDER_READY` instead of rendering on `PROVIDER_STALE`.
 
-### Two separate booleans (`disableLocalCache` + `cacheFirstInit`)
+### Emit `PROVIDER_READY` on persisted values
 
-An earlier version of this ADR used a single `disableLocalCache` boolean. Adding a second boolean for initialization strategy would have given three meaningful combinations plus one nonsensical one (`disableLocalCache: true` combined with `cacheFirstInit: true` has no cache to load from).
-A single `cacheMode` enum with three explicit values is clearer and avoids the nonsensical combination.
-
-### Platform-specific defaults (local-cache-first on mobile, network-first on web)
-
-The right initialization behavior depends on application type rather than platform. Many web applications (especially PWAs and apps with persistent sessions) benefit from local-cache-first, while some mobile apps might prefer network-first for specific consistency requirements.
-A single default (local-cache-first) with an explicit per-application opt-out is clearer than per-platform defaults that authors would need to learn and override.
+Returning from `initialize()` on a cache hit makes values available at once, but `PROVIDER_READY` then no longer means the values match the current context, and code that trusts it acts on values that may belong to another context.
+Offering this as a provider-wide option alongside the network-confirmed behavior was also rejected: it sets the choice once for every workload in the application, while leveraging distinct events lets each workload choose for itself.
 
 ## Implementation Notes
 
@@ -309,14 +231,14 @@ A single default (local-cache-first) with an explicit per-application opt-out is
 - Providers should version their persisted format so future schema changes can be handled safely
 - Persisting providers should declare themselves `domain-scoped` (per [open-feature/spec#393](https://github.com/open-feature/spec/pull/393)) so the API binds each instance to at most one `domain`. This keeps the `domain` component of the cache key unambiguous and avoids a single shared instance writing entries for more than one `domain`
 - Providers should avoid persisting raw `targetingKey` values when `cacheKeyHash` is sufficient for matching
-- Providers should expose a `cacheMode` option with values `local-cache-first` (default), `network-first`, and `disabled`. `network-first` and `disabled` block `initialize()` on the network request; `local-cache-first` returns from `initialize()` immediately when a persisted entry exists
+- Providers should expose a `cacheMode` option with values `network-first` (default) and `disabled`; with `disabled`, startup emits no `PROVIDER_STALE` and `initialize()` awaits the network request
 - Providers should expose an optional cache-key generator function so applications and wrapping providers can customize the key material (narrowing or broadening the default); the provider always hashes whatever the generator returns
 - Providers should clear or replace persisted entries when the cache key changes, such as on logout or user switch (`targetingKey` change) or when the provider is re-bound to a different `domain`
-- In `local-cache-first` mode, the `initialize()` function should return immediately when a matching cached entry exists, allowing the SDK to emit `PROVIDER_READY` from cache
-- Providers should emit `PROVIDER_CONFIGURATION_CHANGED` when fresh values replace cached values after a background refresh
+- On startup with a matching persisted entry, providers should emit `PROVIDER_STALE` before awaiting the network request, so evaluations return persisted values while it is in flight
+- When fresh values replace persisted ones at startup, `PROVIDER_READY` signals it; later refreshes emit `PROVIDER_CONFIGURATION_CHANGED`
 - If `onContextChanged()` is called while a background refresh is still in-flight, the provider should cancel or discard the in-flight request. The context-change evaluation supersedes it and should be the authoritative write to the persisted entry
-- On the first cold start in `local-cache-first` mode (no persisted entry), `initialize()` blocks on the network request as normal. Local-cache-first initialization only returns immediately once a successful evaluation has been persisted
-- In `network-first` mode, applications should consider lowering the provider's request timeout (e.g., `timeoutMs`) from the default so that initialization falls back to cache or fails quickly when the network is unavailable, rather than leaving users on a loading state for the full timeout
+- On a cold start with no persisted entry, `initialize()` awaits the network request as normal
+- Applications can lower the provider's request timeout (e.g. `timeoutMs`) so `initialize()` fails quickly when the network is unavailable; persisted values stay readable
 - SDK documentation should note that initial evaluations may return cached values (with `CACHED` reason) that are subsequently updated when fresh values arrive
 - Providers should enforce a configurable TTL on persisted entries to ensure stale caches are eventually purged, particularly in cases where the provider can no longer refresh from the server (e.g. persistent auth errors). Since auth and config errors do not clear the persisted cache, the TTL is the mechanism that prevents indefinitely stale data. A persisted entry past its TTL must not be served to the application: the provider should treat it as a cache miss and fall through to the cache-miss path. DevCycle uses a 30-day default (`configCacheTTL`) as a reference.
 - If a storage write fails (e.g. quota exceeded, permission denied), the provider should log the error and continue operating with the fresh values in memory. The previously persisted entry, if any, remains on disk for the next cold start.
@@ -324,6 +246,7 @@ A single default (local-cache-first) with an explicit per-application opt-out is
 ## Open Questions
 
 1. Should providers support caching evaluations for multiple targeting keys (like LaunchDarkly's `maxCachedContexts`), or only retain the most recent? Multi-context caching enables instant user switching on shared devices but increases storage usage.
+   - **Answer:** Only the most recent. Providers keep one entry and drop it when the cache key changes.
 2. Should the storage key include a namespace to prevent collisions when multiple OFREP providers share the same local storage origin?
    - **Answer:** Yes. Providers should support an optional `cacheKeyPrefix` configuration option. When provided, the cache key becomes `hash(cacheKeyPrefix + ":" + targetingKey)` instead of `hash(targetingKey)`. The prefix value is left to the application author (e.g., the OFREP base URL, a project or auth token, or any other distinguishing string). The default (no prefix) keeps the single-provider case simple. See the `cacheKeyPrefix` section in the Decision above.
    - **Amendment:** Collision avoidance no longer depends on an application-supplied prefix. The cache key now ties to the OFREP resource and identity by default (a hash of the OFREP base URL, auth credential, bound `domain`, and `targetingKey`), so providers pointing at different servers, using different credentials, or bound to different domains on the same storage partition do not collide without any application configuration. The bound `domain` relies on [open-feature/spec#393](https://github.com/open-feature/spec/pull/393) supplying it to the provider's `initialize` function. Applications that need to customize namespacing use the cache-key generator (see Open Question #4), which replaces the earlier `cacheKeyPrefix` option. See Open Question #3 for the resource-binding rationale.
